@@ -415,3 +415,7 @@ echo "需要重新启动时，运行 life-agent-offline-restart.sh。"
   compose run --rm --no-deps life-agent alembic -c alembic_oceanbase.ini upgrade head
   compose run --rm --no-deps life-agent alembic -c alembic_oceanbase.ini current
 )
+
+六、在bff权限下设置agent-monitor-live
+    1、参考life-agent/agent/monitor/agent_monitor_client.py
+    2、结合某个具体user_id如"tutu"或“web-bff”这类前端bff的user_id，参考上述agent_monitor_client.py用scripts.manage_api_keys create配置id和api_key
