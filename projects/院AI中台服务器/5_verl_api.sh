@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux宿主机运行；与5_verl_api.py放在同一目录，只输入三个位置参数。
+# Linux宿主机运行；与5_verl_api.py、5_distill_api.py放在同一目录，只输入三个位置参数。
 # bash 5_verl_api.sh 0.0.0.0 7877 /workspace/models/Qwen3-8B
 # 第三个参数也可以是宿主机路径/home/zs/models/Qwen3-8B：优先复用挂载，否则复制。
 # v5：每次执行都停止现有API及本数据目录的任务，无条件部署同目录py并重启API。
@@ -27,7 +27,7 @@ if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); th
 fi
 PORT="$((10#$PORT))"
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-[[ -f "$HERE/5_verl_api.py" ]] || { echo "请把两个文件放在同一目录。" >&2; exit 2; }
+[[ -f "$HERE/5_verl_api.py" && -f "$HERE/5_distill_api.py" ]] || { echo "请将启动脚本和两个 Python 模块放在同一目录。" >&2; exit 2; }
 command -v docker >/dev/null || { echo "宿主机没有docker。" >&2; exit 2; }
 DOCKER=(docker)
 if ! docker info >/dev/null 2>&1; then
@@ -101,13 +101,15 @@ INNER_IP="0.0.0.0"
 [[ "$MODE" != host ]] || INNER_IP="$SERVICE_IP"
 # 每次都上传，不做新旧版本比较。暂存文件避免覆盖仍被旧worker读取的源码。
 STAGED="$REMOTE_DIR/.5_verl_api.deploy.$$.${RANDOM}.py"
+STAGED_DISTILL="${STAGED%.py}.distill.py"
 cleanup_stage() {
-    "${DOCKER[@]}" exec "$CONTAINER" rm -f -- "$STAGED" >/dev/null 2>&1 || true
+    "${DOCKER[@]}" exec "$CONTAINER" rm -f -- "$STAGED" "$STAGED_DISTILL" >/dev/null 2>&1 || true
 }
 trap cleanup_stage EXIT
 "${DOCKER[@]}" cp "$HERE/5_verl_api.py" "$CONTAINER:$STAGED"
+"${DOCKER[@]}" cp "$HERE/5_distill_api.py" "$CONTAINER:$STAGED_DISTILL"
 echo "准备强制更新：将停止现有API及其训练、推理、数据处理和排队任务。"
-"${DOCKER[@]}" exec -i "$CONTAINER" "$PY" - "$STATE_DIR" "$REMOTE_DIR/5_verl_api.py" "$STAGED" "$INNER_IP" "$PORT" "$MODEL" "$VERL_DIR" <<'PYDEPLOY'
+"${DOCKER[@]}" exec -i "$CONTAINER" "$PY" - "$STATE_DIR" "$REMOTE_DIR/5_verl_api.py" "$STAGED" "$STAGED_DISTILL" "$INNER_IP" "$PORT" "$MODEL" "$VERL_DIR" <<'PYDEPLOY'
 import datetime
 import fcntl
 import json
@@ -121,7 +123,7 @@ import sys
 import time
 import urllib.request
 
-root, script, staged, bind, port, model, workdir = sys.argv[1:]
+root, script, staged, staged_distill, bind, port, model, workdir = sys.argv[1:]
 root, script, staged = Path(root).resolve(), Path(script).resolve(), Path(staged)
 model = str(Path(model).resolve())
 done = {'succeeded', 'failed', 'cancelled', 'interrupted'}
@@ -135,6 +137,19 @@ try:
 except BlockingIOError:
     sys.exit('另一个启动脚本正在更新此API，请等它完成后再运行。')
 compile(staged.read_bytes(), str(script), 'exec')
+staged_distill = Path(staged_distill)
+distill_script = script.with_name('5_distill_api.py')
+compile(staged_distill.read_bytes(), str(distill_script), 'exec')
+# Stage both files together and exercise imports, route registration and OpenAPI before stopping jobs.
+import tempfile, shutil
+with tempfile.TemporaryDirectory(dir=script.parent) as probe_dir:
+    probe = Path(probe_dir)
+    shutil.copyfile(staged_distill, probe / distill_script.name)
+    shutil.copyfile(staged, probe / script.name)
+    subprocess.run([sys.executable, '-B', '-c',
+        "import importlib; m=importlib.import_module('5_verl_api'); "
+        "assert '/api/v1/distill/spec' in m.create_app().openapi()['paths']"],
+        cwd=probe, env=dict(os.environ, VERL_API_DATA_DIR=str(probe / 'probe_data')), check=True)
 
 def connect():
     return sqlite3.connect(database.as_uri() + '?mode=rw', uri=True, timeout=30)
@@ -317,6 +332,8 @@ print('旧API和任务进程已停止；已取消%d条未完成任务/对话记�
 
 # 无条件原子替换；不会让启动中的解释器读到只复制了一半的源码。
 os.chmod(staged, 0o644)
+os.chmod(staged_distill, 0o644)
+os.replace(staged_distill, distill_script)
 os.replace(staged, script)
 if record.exists():
     record.unlink()

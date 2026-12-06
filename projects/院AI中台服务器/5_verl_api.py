@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Verl Workbench — 容器内单文件CPT/SFT、GPU监控和模型对话。
+"""Verl Workbench — 容器内 CPT/SFT/Distill、GPU监控和模型对话。
 
 启动：python 5_verl_api.py [IP=0.0.0.0] [PORT=7877] [MODEL=/workspace/models/Qwen3-8B]
 仅三个位置参数。宿主机用同目录5_verl_api.sh启动。完整接口规范在下方SPEC和请求模型中，
@@ -43,8 +43,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 SCRIPT = Path(__file__).resolve()
+# The numeric filename cannot be used in an import statement. Load the sibling
+# by absolute path also when verl loads this file as a custom dataset.
+_distill_spec = importlib.util.spec_from_file_location("verl_workbench_distill", SCRIPT.with_name("5_distill_api.py"))
+distill = importlib.util.module_from_spec(_distill_spec)
+sys.modules[_distill_spec.name] = distill
+_distill_spec.loader.exec_module(distill)
 ROOT = Path(os.environ.get("VERL_API_DATA_DIR", "/workspace/verl_api_data")).resolve()
 MODEL_DEFAULT = "/workspace/models/Qwen3-8B"
 LIVE = {"starting", "running", "loading", "ready", "stopping"}
@@ -57,16 +63,16 @@ SETTINGS = {
     "max_upload_bytes": 5 * 1024**3,
 }
 SPEC = r"""
-# 5_verl_api.py 完整接口规范 v1.1
+# 5_verl_api.py 完整接口规范 v1.2
 
 ## 部署与范围
 在已有verl环境的容器中运行，只需IP、PORT、MODEL三个位置参数。
 默认0.0.0.0 7877 /workspace/models/Qwen3-8B。浏览器使用真实服务器IP，而非0.0.0.0。
 数据目录/workspace/verl_api_data，需由/workspace挂载实现持久化。
-代码是一个文件；运行生成数据库、数据集、日志、检查点及模型是正常行为。
+蒸馏模块与主服务同目录部署；运行生成数据库、数据集、日志、检查点及模型是正常行为。
 单机NVIDIA GPU，FSDP/FSDP2；CPT/SFT均支持full/LoRA；文本模型，以Qwen3-8B为适配基线。
 API单worker，重型任务在独立进程；API重启不会主动杀掉训练，按PID+进程创建时间接管。
-本版不提供RL/OPD、多节点训练、视觉输入、tool calling或任意shell执行接口。
+蒸馏详细调用规范 GET /api/v1/distill/spec（公开，?format=json 为结构化版本）；训练和试算共用任务队列。
 
 ## 磁盘查看与手动清理（v1.1）
 所有 /api/v1/storage/* 接口沿用 Bearer Key。仅管理容器可见文件；不扫描宿主机其他目录。
@@ -127,7 +133,7 @@ base和外部注册模型继续受保护；已被其他模型/检查点依赖的
 
 ## 认证/网络/通用结构
 首次启动自动生成/workspace/verl_api_data/api_key（文件0600）。无需第四启动参数。
-除/healthz、/api-spec、/openapi.json、/docs、/redoc外均需Authorization: Bearer <KEY>。
+除/healthz、/api-spec、/api/v1/distill/spec、/openapi.json、/docs、/redoc外均需Authorization: Bearer <KEY>。
 Swagger使用Authorize。Key不要放URL；推荐z-desktop后端代理保管Key。
 CORS默认允许跨源Bearer请求，不使用cookie；PATCH /api/v1/settings可限制cors_origins。
 HTTPS前端需要HTTPS反向代理接入。SSE代理关闭缓冲，读取超时大于15秒。
@@ -142,7 +148,7 @@ state：queued -> starting -> running -> succeeded/failed；取消->stopping->ca
 对象id不可从名称推测。异步操作轮询GET /api/v1/jobs/{id}或订阅events直到结束。
 
 ## 数据准备
-POST /api/v1/datasets {name,task_type:"sft"|"cpt"}创建可编辑原始数据集。
+POST /api/v1/datasets {name,task_type:"sft"|"cpt"|"distill"}创建可编辑原始数据集。
 POST /api/v1/datasets/{id}/samples {samples:[...]}追加，最多10000条/请求。
 GET同路径查看；PUT /samples/{index} {sample:{...}}替换；DELETE /samples/{index}删除。
 POST /api/v1/datasets/{id}/upload：multipart字段file，JSON/JSONL/Parquet，CPT另支持TXT/MD。
@@ -644,7 +650,7 @@ class Schema(BaseModel):
 
 class DatasetRequest(Schema):
     name: str = Field(min_length=1, max_length=200)
-    task_type: Literal["cpt", "sft"] = "sft"
+    task_type: Literal["cpt", "sft", "distill"] = "sft"
 
 
 class DemoRequest(Schema):
@@ -825,6 +831,8 @@ def fingerprint(path):
 
 
 def normalize(row, task):
+    if task == "distill":
+        return distill.normalize(row)
     check(isinstance(row, dict), "样本需JSON对象", "INVALID_SAMPLE", 422)
     meta = {
         "source_id": str(row.get("source_id") or ""),
@@ -1144,6 +1152,15 @@ def prepare_data(db, job):
             ("enable_thinking", pa.bool_()),
         ]
     )
+    is_distill = ds["task_type"] == "distill"
+    if is_distill:
+        check(cfg.overlength != "truncate", "蒸馏 prompt 需保留对话边界，请选择 error 或 drop")
+        schema = pa.schema([
+            ("input_ids", pa.list_(pa.int64())), ("student_messages", pa.list_(pa.struct([
+                ("role", pa.string()), ("content", pa.string())]))),
+            ("teacher_context", pa.string()), ("source_id", pa.string()), ("raw_index", pa.int64()),
+            ("enable_thinking", pa.bool_())])
+        report["train_missing_context"] = 0
     seen = set()
     lengths = []
     buffers = {s: [] for s in ("train", "val")}
@@ -1176,7 +1193,7 @@ def prepare_data(db, job):
                 )
                 split = "val" if score < cfg.validation_ratio else "train"
                 # 每条原始样本先整体校验，skip不会留下半条多轮对话。
-                encoded = list(
+                encoded = [distill.encode_sample(tok, r)] if is_distill else list(
                     cpt_tokens(tok, r, cfg.max_length)
                     if ds["task_type"] == "cpt"
                     else sft_tokens(tok, r, cfg.assistant_scope)
@@ -1197,7 +1214,7 @@ def prepare_data(db, job):
                         item["loss_mask"] = item["loss_mask"][: cfg.max_length]
                         report["truncated"] += 1
                     check(
-                        sum(item["loss_mask"]) > 0,
+                        is_distill or sum(item["loss_mask"]) > 0,
                         "没有有效监督token",
                         "NO_TARGET_TOKENS",
                         422,
@@ -1207,7 +1224,9 @@ def prepare_data(db, job):
                     buffers[split].append(item)
                     report[split + "_samples"] += 1
                     report["total_tokens"] += len(item["input_ids"])
-                    report["supervised_tokens"] += sum(item["loss_mask"])
+                    report["supervised_tokens"] += sum(item.get("loss_mask", []))
+                    if is_distill and split == "train" and not item["teacher_context"].strip():
+                        report["train_missing_context"] += 1
                     lengths.append(len(item["input_ids"]))
                     if len(buffers[split]) >= 256:
                         writers[split].write_table(
@@ -1875,7 +1894,7 @@ def export_model(db, job):
     stage = out / "hf_stage"
     final = out / "model"
     kind = "full"
-    if lora:
+    if lora and ck.get("format") != "distill_peft_v1":
         atomic(
             p / "lora_train_meta.json",
             {
@@ -1884,23 +1903,26 @@ def export_model(db, job):
                 "task_type": "CAUSAL_LM",
             },
         )
-    logged_process(
-        db,
-        job,
-        [
-            sys.executable,
-            "-m",
-            "verl.model_merger",
-            "merge",
-            "--backend",
-            "fsdp",
-            "--local_dir",
-            str(p),
-            "--target_dir",
-            str(stage),
-        ],
-        cwd=str(verl_path().parent),
-    )
+    if ck.get("format") == "distill_peft_v1":
+        shutil.copytree(p / "adapter", stage / "lora_adapter")
+    else:
+        logged_process(
+            db,
+            job,
+            [
+                sys.executable,
+                "-m",
+                "verl.model_merger",
+                "merge",
+                "--backend",
+                "fsdp",
+                "--local_dir",
+                str(p),
+                "--target_dir",
+                str(stage),
+            ],
+            cwd=str(verl_path().parent),
+        )
     if lora:
         adapter = stage / "lora_adapter"
         check(
@@ -1941,6 +1963,15 @@ def export_model(db, job):
         shutil.rmtree(stage)
     else:
         stage.rename(final)
+    if ck.get("format") == "distill_peft_v1":
+        # save_pretrained can rewrite tokenizer_config.json (even for an unchanged
+        # tokenizer). Preserve the prepared dataset's byte-level identity on export.
+        source = Path(base.get("tokenizer_path", base["path"]))
+        original = fingerprint(source)
+        for name in fingerprint(final).keys() - original.keys():
+            (final / name).unlink()
+        for name in original:
+            shutil.copy2(source / name, final / name)
     verify_model(final, kind)
     model = db.add(
         "model",
@@ -2111,6 +2142,17 @@ def worker():
             result = export_model(db, job)
         elif kind == "inference":
             result = inference_worker(db, job)
+        elif kind in ("train", "distill_dry_run") and job["request"].get("task_type") == "distill":
+            # Set visibility before the first import of torch/transformers in this fresh worker.
+            os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(job["gpu_uuids"])
+            os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            import torch
+            devices = [torch.device("cuda", i) for i in range(len(job["gpu_uuids"]))]
+            for device in devices:
+                with torch.cuda.device(device):
+                    check(torch.cuda.is_bf16_supported(including_emulation=False), "蒸馏后端要求 BF16 GPU", "GPU_UNAVAILABLE", 503)
+            cfg = job["training_config"]["resolved_config"]
+            result = distill.run(db, job, tokenizer(cfg["student_model"]["tokenizer_path"]), devices)
         elif kind == "train":
             env = subenv(
                 VERL_API_MODE="rank",
@@ -2267,7 +2309,7 @@ class StorageLeaseMiddleware:
         path = scope.get("path", "")
         guarded = scope["type"] == "http" and (
             any(path.startswith("/api/v1/" + prefix) for prefix in
-                ("datasets", "dataset-versions", "models", "exports", "inference"))
+                ("datasets", "dataset-versions", "models", "exports", "inference", "distill/dry-run"))
             or (path.startswith("/api/v1/jobs") and (scope.get("method") == "POST" or path.endswith("/logs"))))
         if not guarded:
             return await self.app(scope, receive, send)
@@ -2334,7 +2376,7 @@ class Storage:
         if values.get("dataset_id"):
             obj = self.db.get(values["dataset_id"], "dataset")
             check(obj.get("state") != "deleted", "数据集已删除", "ARTIFACT_UNAVAILABLE", 409)
-        for field, kind in (("model_id", "model"), ("dataset_version_id", "dataset_version"),
+        for field, kind in (("model_id", "model"), ("teacher_model_id", "model"), ("dataset_version_id", "dataset_version"),
                             ("checkpoint_id", "checkpoint"), ("resumed_from", "checkpoint")):
             if values.get(field):
                 obj = self.db.get(values[field], kind)
@@ -2416,7 +2458,7 @@ class Storage:
                     reasons.append("仍被模型依赖: " + obj["id"])
         for obj in self.db.all("checkpoint"):
             if obj["id"] not in deleting_records and obj.get("state") not in ("missing", "deleted") and Path(obj["path"]).exists():
-                for key in ("base_model_id", "model_id"):
+                for key in ("base_model_id", "model_id", "teacher_model_id"):
                     if obj.get(key) and any(storage_overlap(p, q) for q in self.model_paths(obj[key])):
                         reasons.append("检查点恢复/导出仍依赖此模型: " + obj["id"])
         for obj in self.db.all("dataset_version"):
@@ -2437,6 +2479,8 @@ class Storage:
             ids = set(job.get("served_models", []))
             if req.get("model_id"):
                 ids.add(req["model_id"])
+            if job.get("teacher_model_id"):
+                ids.add(job["teacher_model_id"])
             for mid in ids:
                 paths += self.model_paths(mid)
             for ref in (req.get("checkpoint_id"), req.get("dataset_version_id"), job.get("resumed_from")):
@@ -2444,7 +2488,7 @@ class Storage:
                     obj = self.db.get(ref)
                     paths.append(obj["path"])
                     if obj["kind"] == "checkpoint":
-                        for key in ("base_model_id", "model_id"):
+                        for key in ("base_model_id", "model_id", "teacher_model_id"):
                             if obj.get(key):
                                 paths += self.model_paths(obj[key])
             if any(storage_overlap(p, q) for q in paths):
@@ -2554,7 +2598,7 @@ class Storage:
             req = j.get("request", {})
             refs = set(j.get("served_models", []))
             refs.update(v for v in (j.get("dataset_id"), j.get("version_id"), j.get("resumed_from"),
-                        req.get("model_id"), req.get("dataset_version_id"), req.get("checkpoint_id")) if v)
+                        j.get("teacher_model_id"), req.get("model_id"), req.get("dataset_version_id"), req.get("checkpoint_id")) if v)
             for oid in ids & refs:
                 reasons.append({"id": oid, "reason": "活跃或排队任务仍引用此记录" if report["status"] != "unknown" else "引用任务的进程归属无法核验", "dependent_id": j["id"], "process_status": report})
         for model in self.db.all("model"):
@@ -2562,7 +2606,7 @@ class Storage:
                 reasons.append({"id": model["base_model_id"], "reason": "其他模型仍依赖此底座", "dependent_id": model["id"]})
         for ck in self.db.all("checkpoint"):
             if ck["id"] not in ids and ck["state"] not in ("missing", "deleted"):
-                for key in ("base_model_id", "model_id"):
+                for key in ("base_model_id", "model_id", "teacher_model_id"):
                     if ck.get(key) in ids:
                         reasons.append({"id": ck[key], "reason": "检查点恢复/导出仍依赖此模型", "dependent_id": ck["id"]})
         if any(self.m.chat_counts.values()):
@@ -2794,6 +2838,7 @@ class Manager:
         self.thread = None
         self.filelock = None
         self.environment = None
+        self.distill_runtime = None
         self.gpu_time = 0
         self.gpu_value = {"available": False, "gpus": [], "error": "尚未采样"}
         key = self.db.root / "api_key"
@@ -2888,6 +2933,8 @@ class Manager:
         id = ident("job")
         p = self.db.root / "jobs" / id
         p.mkdir(parents=True)
+        if kw.get("training_config"):
+            atomic(p / "resolved_config.json", kw["training_config"]["resolved_config"])
         obj = self.db.add(
             "job",
             {
@@ -2907,6 +2954,91 @@ class Manager:
         )
         self.db.emit(id, "state", {"state": "queued"})
         return obj
+
+    def distill_capabilities(self, snap=None):
+        with self.probe_lock:
+            if self.distill_runtime is None:
+                path = self.db.root / "distill_probe.json"
+                command([sys.executable, str(SCRIPT)], timeout=90,
+                        env=subenv(VERL_API_MODE="distill_probe", VERL_API_OUTPUT=str(path)))
+                self.distill_runtime = json.loads(path.read_text())
+        return distill.capabilities(snap or self.gpus(), self.distill_runtime)
+
+    def distill_config(self, r):
+        cfg = distill.resolve(r)
+        teacher_id = cfg["teacher"]["model_id"] or r.model_id
+        self.storage.admit(r.model_dump(), {"teacher_model_id": teacher_id})
+        dv = self.db.get(r.dataset_version_id, "dataset_version")
+        distill.require(dv["task_type"] == "distill", "dataset_version_id", "需要 distill 数据版本")
+        vocab_sizes = []
+        for key, mid in (("student_model", r.model_id), ("teacher_model", teacher_id)):
+            model = self.db.get(mid, "model")
+            adapter = model["model_kind"] == "lora"
+            base = self.db.get(model["base_model_id"], "model") if adapter else model
+            tp = model.get("tokenizer_path", base["path"])
+            if key == "student_model":
+                distill.require(fingerprint(tp) == dv["fingerprint"], "model_id", "学生 tokenizer 或模板变更，请重新准备数据")
+            elif fingerprint(tp) != dv["fingerprint"]:
+                student_tok = tokenizer(cfg["student_model"]["tokenizer_path"])
+                distill.require(distill.tokenizer_compatible(student_tok, tokenizer(tp)), "teacher.model_id",
+                                "教师与学生的词表 ID 或特殊 token 不兼容")
+            verify_model(base["path"], "full")
+            config = json.loads((Path(base["path"]) / "config.json").read_text())
+            vocab_sizes.append(config.get("text_config", config).get("vocab_size"))
+            if adapter:
+                verify_model(model["path"], "lora")
+            cfg[key] = dict(id=mid, base_id=base["id"], base_path=base["path"], tokenizer_path=tp,
+                            adapter_path=model["path"] if adapter else None)
+        distill.require(vocab_sizes[0] == vocab_sizes[1], "teacher.model_id", "师生输出词表维度不同")
+        k = cfg["objective"]["k"]
+        distill.require(k is None or not vocab_sizes[0] or k <= vocab_sizes[0], "objective.k", "k 超出模型词表大小")
+        if cfg["student_model"]["adapter_path"]:
+            ac = json.loads((Path(cfg["student_model"]["adapter_path"]) / "adapter_config.json").read_text())
+            actual = dict(rank=ac["r"], alpha=ac["lora_alpha"], target_modules=ac["target_modules"])
+            distill.require("lora" not in r.model_fields_set or r.lora.model_dump() == actual, "lora",
+                            "继续已有 adapter 时沿用其配置，请省略 lora 或传相同值")
+            cfg["lora"] = actual
+        t = cfg["teacher"]
+        distill.require(t["context_mode"] == "same" or (t["context_text"] or "").strip()
+                        or not dv["report"]["train_missing_context"], "teacher.context_text",
+                        "部分训练样本缺少教师材料，请提供任务级 context_text")
+        cfg["max_prompt_length"] = dv["prepare_config"]["max_length"]
+        snap = self.gpus(True)
+        gpu_uuids = select_gpus(r.gpu_ids, snap)
+        caps = self.distill_capabilities(snap)
+        check(caps["available"], "；".join(caps["reasons"]), "DEPENDENCY_MISSING", 503)
+        by_uuid = {d["uuid"]: d["bf16"] for d in caps["devices"] if d["uuid"]}
+        for uuid in gpu_uuids:
+            uid = uuid.removeprefix("GPU-").lower()
+            check(by_uuid.get(uid, True), "选择的 GPU 不支持 BF16: " + uuid, "GPU_UNAVAILABLE", 503)
+        cfg["versions"] = caps["versions"]
+        cfg["gpu_roles"] = {"student": gpu_uuids[0], "teacher": gpu_uuids[-1]}
+        # Stable across HTTP field order. A successful dry run is evidence for
+        # this exact resolved setup, not for all models using the same recipe.
+        digest = hashlib.sha256(json.dumps(cfg, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        with self.db.connect() as conn:
+            trial = conn.execute("""SELECT id FROM objects WHERE kind='job' AND state='succeeded'
+                AND json_extract(payload,'$.job_type')='distill_dry_run'
+                AND json_extract(payload,'$.training_config.config_sha256')=?
+                ORDER BY created DESC LIMIT 1""", (digest,)).fetchone()
+        return dict(resolved_config=cfg, config_sha256=digest, verified_dry_run_id=trial["id"] if trial else None,
+                    gpu_uuids=gpu_uuids, warnings=(
+            ["教师与学生起点及输入相同，初始 KL 预期为零"]
+            if teacher_id == r.model_id and t["context_mode"] == "same" else []))
+
+    def distill_job(self, r, dry_run=None, resumed_from=None):
+        with self.lock:
+            cfg = self.distill_config(r)
+            if dry_run:
+                size = self.db.get(r.dataset_version_id)["report"]["train_samples"]
+                distill.require(dry_run["sample_index"] < size, "sample_index", "超出训练集")
+            # Preserve explicit overrides so a resume re-applies the same versioned recipe.
+            body = r.model_dump(exclude_unset=True)
+            body["model_id"] = r.model_id
+            job = self.job("distill_dry_run" if dry_run else "train", body, training_config=cfg,
+                           gpu_uuids=cfg["gpu_uuids"], teacher_model_id=cfg["resolved_config"]["teacher_model"]["id"],
+                           dry_run=dry_run, resumed_from=resumed_from)
+            return job
 
     def validate(self, r, resume=None):
         with self.lock:
@@ -3039,7 +3171,7 @@ class Manager:
                         if conflict:
                             for a in conflict:
                                 if (
-                                    j["job_type"] == "train"
+                                    j["job_type"] in ("train", "distill_dry_run")
                                     and a["job_type"] == "inference"
                                     and a["state"] == "ready"
                                     and settings(self.db)["auto_unload_inference"]
@@ -3176,7 +3308,7 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
             m.close()
 
     app = FastAPI(
-        title="Verl CPT/SFT & Chat API",
+        title="Verl CPT/SFT, Distill & Chat API",
         version=VERSION,
         lifespan=lifespan,
         description="完整接口规范/api-spec；请求字段、默认值、范围见本OpenAPI。",
@@ -3196,6 +3328,11 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
         )
 
     api = APIRouter(dependencies=[Depends(auth)])
+
+    @app.exception_handler(distill.DistillError)
+    async def distill_error(request, e):
+        return JSONResponse({"error": {"code": e.code, "message": str(e),
+                                       "details": {"field": e.field}}}, status_code=422)
 
     @app.exception_handler(Error)
     async def error_handler(request, e):
@@ -3393,7 +3530,8 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
     def capabilities():
         p = m.probe()
         return {
-            "task_types": ["cpt", "sft"],
+            "task_types": ["cpt", "sft", "distill"],
+            "distill": m.distill_capabilities(),
             "finetune": ["full", "lora"],
             "engines": ["fsdp", "fsdp2"],
             "multi_node": False,
@@ -3417,6 +3555,7 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
         return {
             "verl": m.probe()["defaults"],
             "train_request": TrainRequest.model_json_schema(),
+            "distill_request": distill.DistillRequest.model_json_schema(),
             "prepare_request": PrepareRequest.model_json_schema(),
             "inference_request": InferenceRequest.model_json_schema(),
             "chat_request": ChatRequest.model_json_schema(),
@@ -3558,7 +3697,7 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
         )
         check(
             ds["task_type"] == "cpt" or ext not in (".txt", ".md"),
-            "SFT需问答数据",
+            "SFT/蒸馏需要结构化样本",
             "INVALID_DATA",
             422,
         )
@@ -3666,7 +3805,7 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
                 row["decoded_text"] = tok.decode(
                     row["input_ids"], skip_special_tokens=False, clean_up_tokenization_spaces=False
                 )
-                row["supervised_text"] = tok.decode(
+                row["supervised_text"] = None if dv["task_type"] == "distill" else tok.decode(
                     [t for t, mask in zip(row["input_ids"], row["loss_mask"]) if mask],
                     skip_special_tokens=False,
                     clean_up_tokenization_spaces=False,
@@ -3696,12 +3835,37 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
         )
 
     @api.post("/api/v1/jobs/validate", tags=["训练"])
-    def validate(r: TrainRequest):
+    def validate(r: TrainRequest | distill.DistillRequest):
+        if isinstance(r, distill.DistillRequest):
+            return m.distill_config(r)
         return m.validate(r)
 
     @api.post("/api/v1/jobs", status_code=202, tags=["训练"])
-    def train(r: TrainRequest):
+    def train(r: TrainRequest | distill.DistillRequest):
+        if isinstance(r, distill.DistillRequest):
+            return public(m.distill_job(r))
         return public(m.train(r, m.validate(r)))
+
+    @app.get("/api/v1/distill/spec", tags=["公开文档"],
+             responses={200: {"content": {"text/markdown": {"schema": {"type": "string"}},
+                                          "application/json": {"schema": {"type": "object"}}}}})
+    def distill_spec(format: Literal["markdown", "json"] = "markdown"):
+        contract = distill.contract()
+        if format == "json":
+            return contract
+        return PlainTextResponse(distill.markdown(contract), media_type="text/markdown")
+
+    @api.get("/api/v1/distill/presets", tags=["蒸馏"])
+    def distill_presets():
+        return distill.catalog()
+
+    @api.get("/api/v1/distill/capabilities", tags=["蒸馏"])
+    def distill_capabilities():
+        return m.distill_capabilities()
+
+    @api.post("/api/v1/distill/dry-run", status_code=202, tags=["蒸馏"])
+    def distill_dry_run(r: distill.DryRun):
+        return public(m.distill_job(r.config, dry_run=r.model_dump(exclude={"config"})))
 
     @api.get("/api/v1/jobs", tags=["任务"])
     def jobs(
@@ -3744,6 +3908,9 @@ def create_app(model_path=MODEL_DEFAULT, manager=None):
             "检查点不属于本任务或不可恢复",
         )
         body = dict(original["request"])
+        if body.get("task_type") == "distill":
+            body.update(epochs=body.get("epochs", 1) + r.additional_epochs, max_steps=None)
+            return public(m.distill_job(distill.DistillRequest.model_validate(body), resumed_from=ck["id"]))
         body.update(
             epochs=int(original["training_config"]["overrides"]["trainer.total_epochs"])
             + r.additional_epochs,
@@ -4294,6 +4461,9 @@ def main():
         return
     if mode == "worker":
         worker()
+        return
+    if mode == "distill_probe":
+        atomic(os.environ["VERL_API_OUTPUT"], distill.runtime_probe())
         return
     if mode == "probe":
         atomic(os.environ["VERL_API_OUTPUT"], probe())

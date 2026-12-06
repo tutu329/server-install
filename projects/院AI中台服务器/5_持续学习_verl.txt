@@ -649,13 +649,14 @@ uv run --frozen --all-packages \
 '
 # -------------------------------------------------/最小训练测试的完整指令(lora)--------------------------------------------------
 
-十二、支持cpt和sft的verl的fastapi接口系统和接口规范说明
+十二、CPT、SFT 与蒸馏训练的 FastAPI 服务和接口规范
     1、文件准备——宿主机操作
-        将 5_verl_api.sh 和 5_verl_api.py 放在宿主机同一个目录，例如 ~/sh。
+        将 5_verl_api.sh、5_verl_api.py 和 5_distill_api.py 放在宿主机同一个目录，例如 ~/sh。
         使用新版 5_verl_api.sh：文件头说明“仅使用Docker原生网络”，不包含自写 TCP 转发。
         Python 服务在 verl-l40s 容器内，使用 /workspace/verl/.venv/bin/python 运行，不需要在宿主机安装 Python。
         sh 会在容器现有虚拟环境中补齐缺少的 Web 接口依赖；不会重装训练环境。
-        完整接口规范写在 5_verl_api.py 中，服务启动后也可通过 /api-spec、/openapi.json 和 /docs 获取。
+        服务启动后通过 /api-spec、/openapi.json 和 /docs 获取总规范。蒸馏专章 GET /api/v1/distill/spec 可直接交给前端 code agent，?format=json 返回结构化规范。
+        蒸馏使用本地 Transformers + PEFT 同步 LoRA 后端，默认两张卡分别运行学生和教师，也可同卡。先查 /api/v1/distill/capabilities，按规范准备 distill 数据，用 validate、dry-run 确认预设与显存，再提交 /api/v1/jobs。
 
     2、确认模型和执行位置
         如果已经执行第十一节，容器内应已有 /workspace/models/Qwen3-8B。
