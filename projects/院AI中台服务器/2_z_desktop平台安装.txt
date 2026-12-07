@@ -661,3 +661,7 @@ PY
     2. 打开系统时调用 open。返回 202 就显示“启动中”并轮询详情；state 变为 ready 后再调用 open，使用新返回的 launch_url 打开页面。
     3. 分享开关使用 visibility。公开后从响应读取 public_url 和 meta_url，分别用于“复制系统链接”和“复制 API 说明”。不要自行拼接应用域名。
     4. 录屏是异步任务。提交后轮询详情中的 preview.status，完成后通过 BFF 加载 cover_url 和 video_url。
+
+十、在bff权限下设置agent-monitor-live
+    1、参考life-agent/agent/monitor/agent_monitor_client.py
+    2、结合某个具体user_id如"tutu"或“web-bff”这类前端bff的user_id，参考上述agent_monitor_client.py用scripts.manage_api_keys create配置id和api_key
