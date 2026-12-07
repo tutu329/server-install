@@ -644,3 +644,20 @@ PY
                    echo
                    export SYSTEM_API_KEY
             ）
+
+九、用户系统管理系统的前端构建（通过meta获取后台接口规范信息）指令（若前端尚未构建用户系统管理系统界面）
+    请为 z-desktop 开发“我的系统”管理页面。先读取以下两份管理接口规范：
+
+    OpenAPI（路径、请求参数、响应模型、鉴权）
+    https://zai.zepdi.com:18118/backend/user-systems/openapi.json
+
+    Meta（调用顺序、状态处理、前端接入说明）
+    https://zai.zepdi.com:18118/backend/user-systems/meta
+
+    页面需要支持系统列表、打开、关闭、删除、公开分享、截图和演示视频。
+
+    接入时请注意：
+    1. 复用前端项目已有的登录和 BFF 代理。用户工作 Key 由 BFF 注入，不放进浏览器代码。
+    2. 打开系统时调用 open。返回 202 就显示“启动中”并轮询详情；state 变为 ready 后再调用 open，使用新返回的 launch_url 打开页面。
+    3. 分享开关使用 visibility。公开后从响应读取 public_url 和 meta_url，分别用于“复制系统链接”和“复制 API 说明”。不要自行拼接应用域名。
+    4. 录屏是异步任务。提交后轮询详情中的 preview.status，完成后通过 BFF 加载 cover_url 和 video_url。
