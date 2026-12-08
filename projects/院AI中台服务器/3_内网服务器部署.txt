@@ -351,6 +351,7 @@ echo "新代码镜像已准备好；上一个版本保留为：$BACKUP_IMAGE"
 
 echo "==> 启动基础服务"
 compose up -d --no-build --pull never oceanbase redis traefik
+compose restart traefik
 
 if [[ "$RUN_MIGRATION" == "1" ]]; then
   echo "==> 执行数据库迁移"
