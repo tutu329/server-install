@@ -1,0 +1,46 @@
+1、外网机上
+    # 安装
+        mkdir claude-offline && cd claude-offline
+        npm init -y
+        npm install @anthropic-ai/claude-code
+
+    # 打包，保留目录结构和权限
+        tar -czf claude-offline.tar.gz node_modules package.json package-lock.json
+
+    # 下载内网需要的claude-code所需的node.js
+        https://nodejs.org/dist/v18.20.8/node-v18.20.8-linux-x64.tar.xz
+
+2、将压缩包和ds_sh.sh复制到内网机后
+    # 安装node.js
+        mkdir -p ~/nodejs
+        tar -xf node-v18.20.8-linux-x64.tar.xz -C ~/nodejs --strip-components=1
+
+    # 临时将 Node.js 加入 PATH 进行验证
+        export PATH="$HOME/nodejs/bin:$PATH"
+        node --version  # 应输出 v18.x 或更高
+        npm --version
+
+    # 在claude-offline.tar.gz文件夹下
+    sudo mkdir -p /opt/claude-offline
+    sudo chown -R tutu:tutu /opt/claude-offline
+    tar -xzf claude-offline.tar.gz -C /opt/claude-offline
+
+    # 解压后验证
+    node node_modules/@anthropic-ai/claude-code/cli.js --version
+
+    # node.js和claude code的路径引用
+# ---------------------------------路径引用添加指令--------------------------------------------
+cat >> ~/.bashrc <<'EOF'
+# Node.js (offline, optional)
+export PATH="$HOME/nodejs/bin:$PATH"
+# Claude Code native binary (glibc)
+export PATH="/opt/claude-offline/node_modules/@anthropic-ai/claude-code-linux-x64:$PATH"
+EOF
+source ~/.bashrc
+# --------------------------------/路径引用添加指令--------------------------------------------
+
+    # 然后调整ds_sh.sh
+        1、ANTHROPIC_BASE_URL调整为院提供的API地址（可能必须是anthropic接口如：https://ws-8duxq2bkrvwontzh.cn-beijing.maas.aliyuncs.com/apps/anthropic）
+        2、设置Z_DESKTOP_DEFAULT_API_KEY
+        3、设置ANTHROPIC_MODEL
+        即可
